@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Помощь на расстоянии</title>
+<style>
+  :root { --bg:#14161a; --panel:#1d2026; --text:#e8eaed; --muted:#9aa0a6; --accent:#ff5a00; --ok:#34c759; --warn:#ffb020; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:15px -apple-system, "Segoe UI", sans-serif; }
+  #connect { max-width:380px; margin:12vh auto 0; padding:0 16px; }
+  #connect h1 { font-size:22px; margin:0 0 18px; }
+  label { display:block; margin:12px 0 4px; color:var(--muted); font-size:13px; }
+  input[type=text] { width:100%; padding:10px 12px; font-size:18px; background:var(--panel); color:var(--text); border:1px solid #333a44; border-radius:8px; letter-spacing:2px; text-transform:uppercase; }
+  input#name, input#relay { letter-spacing:normal; text-transform:none; font-size:15px; }
+  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid #333a44; border-radius:8px; padding:8px 14px; cursor:pointer; }
+  button:hover { border-color:#566; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; width:100%; margin-top:18px; padding:11px; font-size:16px; }
+  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  #msg { margin-top:14px; min-height:20px; color:var(--warn); }
+  #session { display:none; height:100%; flex-direction:column; }
+  #bar { display:flex; gap:8px; align-items:center; padding:8px 12px; background:var(--panel); flex-wrap:wrap; }
+  #bar .sp { flex:1; }
+  #status { color:var(--muted); font-size:13px; }
+  #status.paused { color:var(--warn); }
+  #stage { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:8px; }
+  canvas { max-width:100%; max-height:100%; background:#000; touch-action:none; outline:none; }
+  canvas.control { cursor:crosshair; }
+  canvas.draw { cursor:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><circle cx='10' cy='10' r='5' fill='%23ff3b30'/></svg>") 10 10, crosshair; }
+  input[type=color] { width:36px; height:34px; padding:2px; background:var(--panel); border:1px solid #333a44; border-radius:8px; }
+</style>
+</head>
+<body>
+
+<div id="connect">
+  <h1>Помощь на расстоянии</h1>
+  <label for="code">Код, который назвал Миша</label>
+  <input type="text" id="code" maxlength="9" placeholder="XXXX-XXXX" autocomplete="off" autofocus>
+  <label for="name">Как тебя показать Мише</label>
+  <input type="text" id="name" value="Платон">
+  <label for="relay">Сервер</label>
+  <input type="text" id="relay">
+  <button class="primary" id="go">Подключиться</button>
+  <div id="msg"></div>
+</div>
+
+<div id="session">
+  <div id="bar">
+    <button id="bControl" class="on">Управлять</button>
+    <button id="bDraw">Рисовать</button>
+    <input type="color" id="color" value="#ff3b30" title="Цвет линии">
+    <button id="bClear">Стереть</button>
+    <button id="bKeys" class="on" title="Передавать нажатия клавиш Мише">Клавиатура</button>
+    <div class="sp"></div>
+    <span id="status">Ждём разрешения Миши...</span>
+    <button id="bExit">Выйти</button>
+  </div>
+  <div id="stage"><canvas id="screen" tabindex="0" class="control"></canvas></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const relayInput = $('relay');
+relayInput.value = (location.protocol === 'https:' ? 'wss://' : 'ws://') + (location.host || 'localhost:8765');
+try { const s = localStorage.getItem('rh_name'); if (s) $('name').value = s; } catch (e) {}
+
+let ws = null, mode = 'control', keysOn = true, accepted = false;
+let frame = null, mishaCur = null, paused = false;
+const strokes = [];                // {t, pts[], c}  — на моей стороне, чтобы видеть что нарисовал
+const STROKE_TTL = 5000;
+const canvas = $('screen'), ctx = canvas.getContext('2d');
+let dirty = true;
+
+function setMsg(t) { $('msg').textContent = t; }
+function setStatus(t, cls) { const s = $('status'); s.textContent = t; s.className = cls || ''; }
+
+$('go').onclick = connect;
+$('code').addEventListener('keydown', e => { if (e.key === 'Enter') connect(); });
+
+function connect() {
+  const code = $('code').value.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  if (code.length < 4) return setMsg('Введи код.');
+  try { localStorage.setItem('rh_name', $('name').value); } catch (e) {}
+  setMsg('Подключаемся...');
+  ws = new WebSocket(`${relayInput.value.replace(/\/$/, '')}/?role=viewer&code=${code}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', name: $('name').value.trim() || 'Помощник' }));
+  ws.onclose = e => {
+    if (!accepted) { setMsg(e.code === 4004 ? 'Такого кода нет. Проверь его у Миши.' : e.code === 4001 ? 'К этому коду уже кто-то подключён.' : 'Не удалось подключиться.'); }
+    else { endSession('Связь закрыта.'); }
+  };
+  ws.onmessage = onMessage;
+}
+
+async function onMessage(ev) {
+  if (typeof ev.data !== 'string') {
+    const bmp = await createImageBitmap(new Blob([ev.data], { type: 'image/jpeg' }));
+    if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
+    frame = bmp; dirty = true; return;
+  }
+  const d = JSON.parse(ev.data);
+  if (d.t === 'accepted') {
+    accepted = true;
+    $('connect').style.display = 'none';
+    $('session').style.display = 'flex';
+    setStatus('Подключено'); canvas.focus();
+  } else if (d.t === 'denied') {
+    setMsg('Миша отклонил подключение.'); ws.close();
+  } else if (d.t === 'paused') {
+    paused = d.on;
+    setStatus(paused ? 'Миша сейчас сам работает, ты на паузе' : 'Подключено', paused ? 'paused' : '');
+  } else if (d.t === 'cur') {
+    mishaCur = d; dirty = true;
+  } else if (d.t === 'peer_left') {
+    endSession('Миша отключился.');
+  }
+}
+
+function endSession(text) {
+  accepted = false; frame = null;
+  $('session').style.display = 'none';
+  $('connect').style.display = 'block';
+  setMsg(text);
+  try { ws && ws.close(); } catch (e) {}
+}
+$('bExit').onclick = () => endSession('Отключено.');
+
+const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+
+// ---- кнопки
+function setMode(m) {
+  mode = m;
+  $('bControl').classList.toggle('on', m === 'control');
+  $('bDraw').classList.toggle('on', m === 'draw');
+  canvas.className = m; canvas.focus();
+}
+$('bControl').onclick = () => setMode('control');
+$('bDraw').onclick = () => setMode('draw');
+$('bKeys').onclick = () => { keysOn = !keysOn; $('bKeys').classList.toggle('on', keysOn); canvas.focus(); };
+$('bClear').onclick = () => { strokes.length = 0; send({ t: 'clear' }); dirty = true; canvas.focus(); };
+
+// ---- мышь
+function norm(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1), y: Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1) };
+}
+let lastMove = 0, drawing = null, down = false;
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointermove', e => {
+  const p = norm(e);
+  if (mode === 'draw') {
+    if (drawing) {
+      drawing.pts.push([p.x, p.y]);
+      const seg = drawing.pts.slice(-2);
+      const now = performance.now();
+      if (now - lastMove > 16) { lastMove = now; send({ t: 'draw', pts: seg, c: drawing.c }); }
+      dirty = true;
+    }
+    return;
+  }
+  const now = performance.now();
+  if (now - lastMove < 25) return;
+  lastMove = now;
+  send({ t: 'move', x: p.x, y: p.y });
+});
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId); canvas.focus();
+  const p = norm(e);
+  if (mode === 'draw') {
+    drawing = { t: performance.now(), pts: [[p.x, p.y]], c: $('color').value };
+    strokes.push(drawing);
+    send({ t: 'draw', pts: [[p.x, p.y]], c: drawing.c });
+    dirty = true;
+    return;
+  }
+  down = true;
+  send({ t: 'down', x: p.x, y: p.y, b: e.button });
+});
+canvas.addEventListener('pointerup', e => {
+  const p = norm(e);
+  if (mode === 'draw') {
+    if (drawing) { drawing.end = performance.now(); drawing = null; }
+    return;
+  }
+  if (down) { down = false; send({ t: 'up', x: p.x, y: p.y, b: e.button }); }
+});
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (mode !== 'control') return;
+  const p = norm(e);
+  send({ t: 'wheel', x: p.x, y: p.y, dy: Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 400) / 40 });
+}, { passive: false });
+
+// ---- клавиши
+function keyMsg(e, down) {
+  return { t: 'key', down, code: e.code, key: e.key, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey };
+}
+canvas.addEventListener('keydown', e => {
+  if (!keysOn || mode !== 'control') return;
+  e.preventDefault(); send(keyMsg(e, true));
+});
+canvas.addEventListener('keyup', e => {
+  if (!keysOn || mode !== 'control') return;
+  e.preventDefault(); send(keyMsg(e, false));
+});
+canvas.addEventListener('blur', () => { /* отпускаем всё, что могло залипнуть, на стороне агента при выходе */ });
+
+// ---- отрисовка
+function render() {
+  const now = performance.now();
+  for (let i = strokes.length - 1; i >= 0; i--) {
+    const s = strokes[i];
+    if (!drawing || s !== drawing) { if (now - (s.end || s.t) > STROKE_TTL) { strokes.splice(i, 1); dirty = true; } }
+  }
+  if (dirty) {
+    dirty = false;
+    if (frame) ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+    else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+    const W = canvas.width, H = canvas.height;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(3, W / 300);
+    for (const s of strokes) {
+      ctx.strokeStyle = s.c; ctx.beginPath();
+      s.pts.forEach((p, i) => i ? ctx.lineTo(p[0] * W, p[1] * H) : ctx.moveTo(p[0] * W, p[1] * H));
+      if (s.pts.length === 1) ctx.lineTo(s.pts[0][0] * W + 0.1, s.pts[0][1] * H);
+      ctx.stroke();
+    }
+    if (mishaCur) {                 // курсор Миши: синий кружок
+      const x = mishaCur.x * W, y = mishaCur.y * H, r = Math.max(7, W / 160);
+      ctx.fillStyle = 'rgba(52,152,255,.85)'; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = `${Math.max(12, W / 100)}px sans-serif`; ctx.fillText('Миша', x + r + 4, y + r + 10);
+    }
+  }
+  requestAnimationFrame(render);
+}
+// линии должны гаснуть, даже если кадры не приходят
+setInterval(() => { dirty = true; }, 500);
+render();
+</script>
+</body>
+</html>
